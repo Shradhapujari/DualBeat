@@ -54,5 +54,12 @@ yarn.lock
 next.md
 .vercel
 
-# Large medical datasets (never commit patient data)
-data/
+# Large data / raw patient-level datasets — never commit (public repo)
+data/cases/
+data/cache/
+data/staging/
+data/raw/
+data/logs/
+
+# Old benchmark dir replaced by benchmarks/ (kept locally, out of git)
+/benchmark/

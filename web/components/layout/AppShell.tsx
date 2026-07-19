@@ -18,11 +18,11 @@ import { useDualBeatStore, type PipelineStatus } from "@/lib/store";
 import { redisStats } from "@/lib/api";
 import { useTraceStream } from "@/hooks/useTraceStream";
 import { DisclaimerModal } from "@/components/safety/DisclaimerModal";
-import { WeaveBadge } from "@/components/eval/WeaveBadge";
 import { CaseIntakePanel } from "@/components/intake/CaseIntakePanel";
 import { AgentTraceTimeline } from "@/components/trace/AgentTraceTimeline";
 import { SimulationCharts } from "@/components/charts/SimulationCharts";
 import { HeartScene } from "@/components/heart/HeartScene";
+import { CareGuardConsole } from "@/components/careguard/CareGuardConsole";
 import { EvalScorecard } from "@/components/eval/EvalScorecard";
 import { RedisStatsRail } from "@/components/redis/RedisStatsRail";
 import { CopilotDock } from "@/components/copilot/CopilotDock";
@@ -49,11 +49,15 @@ function statusKind(status: PipelineStatus): string {
   return "running";
 }
 
-type CenterTab = "twin" | "sim";
+type CenterTab = "twin" | "sim" | "careguard";
+
+const CAREGUARD_TAB_ENABLED =
+  (process.env.NEXT_PUBLIC_CAREGUARD_ENABLED ?? "false").toLowerCase() === "true";
 
 const CENTER_TABS: { id: CenterTab; label: string }[] = [
   { id: "twin", label: "Digital Twin" },
   { id: "sim", label: "Physiology Simulation" },
+  ...(CAREGUARD_TAB_ENABLED ? [{ id: "careguard" as CenterTab, label: "CareGuard" }] : []),
 ];
 
 export function AppShell() {
@@ -83,8 +87,22 @@ export function AppShell() {
 
   return (
     <div className="flex min-h-[100dvh] flex-col bg-[var(--ht-line-strong)] lg:h-[100dvh] lg:min-h-0 lg:overflow-hidden">
-      {/* Slim status bar: live status (left), title (center), Weave (right). */}
+      {/* Slim bar: brand (left) · live status / ready state (right-most). */}
       <header className="flex h-11 flex-none items-center justify-between gap-3 border-b-2 border-[var(--ht-line-strong)] bg-[var(--ht-surface-1)] px-3">
+        <div className="flex min-w-0 items-center gap-2 leading-tight">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/dualbeat-logo.png"
+            alt="DualBeat — Smart Care. Stronger Hearts."
+            className="h-9 w-9 flex-none object-contain"
+          />
+          <div className="min-w-0 text-left">
+            <div className="text-[0.82rem] font-semibold tracking-tight text-ink">DualBeat</div>
+            <div className="truncate text-[0.62rem] text-muted">
+              Multi-agent cardiac digital twin · educational simulation only
+            </div>
+          </div>
+        </div>
         <span
           className="ht-chip flex-none max-w-[42vw] truncate"
           data-status={statusKind(status)}
@@ -97,26 +115,6 @@ export function AppShell() {
             ? `Run failed — ${storeError}`
             : STATUS_LABEL[status]}
         </span>
-        <div className="min-w-0 flex-1 text-center leading-tight">
-          <div className="text-[0.82rem] font-semibold tracking-tight text-ink">
-            DualBeat
-          </div>
-          <div className="truncate text-[0.62rem] text-muted">
-            Multi-agent cardiac digital twin · educational simulation only
-          </div>
-        </div>
-        <div className="flex-none flex items-center gap-2">
-          {/* CareGuard nav — flag-guarded, additive; hidden unless enabled. */}
-          {(process.env.NEXT_PUBLIC_CAREGUARD_ENABLED ?? "false").toLowerCase() === "true" && (
-            <a
-              href="/careguard"
-              className="rounded border border-[var(--ht-line-strong)] px-2 py-1 text-[0.62rem] font-semibold text-ink hover:bg-[var(--ht-line)]"
-            >
-              CareGuard →
-            </a>
-          )}
-          <WeaveBadge />
-        </div>
       </header>
 
       {/* Full-bleed puzzle grid: panels meet at 2px seams, no gaps, no padding. */}
@@ -153,8 +151,12 @@ export function AppShell() {
             <div className="min-h-0 flex-1 [&>*]:h-full">
               {tab === "twin" ? (
                 <ErrorBoundary name="Cardiac viewport"><HeartScene /></ErrorBoundary>
-              ) : (
+              ) : tab === "sim" ? (
                 <ErrorBoundary name="Simulation charts"><SimulationCharts /></ErrorBoundary>
+              ) : (
+                <ErrorBoundary name="CareGuard">
+                  <div className="h-full overflow-y-auto"><CareGuardConsole embedded /></div>
+                </ErrorBoundary>
               )}
             </div>
           </div>
@@ -171,7 +173,12 @@ export function AppShell() {
       </main>
 
       <DisclaimerModal />
-      <ErrorBoundary name="Cardiology Copilot"><CopilotDock /></ErrorBoundary>
+      {/* One copilot per surface: the CareGuard tab has its own dedicated
+          analysis copilot (CareGuardConsole -> CareGuardCopilot), so the
+          cardiac-twin CopilotDock is suppressed there to avoid two launchers. */}
+      {tab !== "careguard" && (
+        <ErrorBoundary name="Cardiology Copilot"><CopilotDock /></ErrorBoundary>
+      )}
     </div>
   );
 }

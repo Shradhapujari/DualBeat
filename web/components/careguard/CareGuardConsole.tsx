@@ -1,8 +1,10 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { careguardApi, CAREGUARD_ENABLED } from "@/lib/careguardApi";
+import { careguardCasesApi, type CaseListRow } from "@/lib/careguardCasesApi";
 import { CareGuardCopilot } from "@/components/careguard/CareGuardCopilot";
+import { useDualBeatStore } from "@/lib/store";
 import type {
   AlternativeCandidate,
   CareGuardRun,
@@ -33,7 +35,9 @@ const SEV_COLOR: Record<string, string> = {
   informational: "#334155", insufficient_evidence: "#64748b",
 };
 
-export function CareGuardConsole() {
+export function CareGuardConsole({ embedded = false }: { embedded?: boolean } = {}) {
+  // When embedded as a tab, the case is whatever the main panel selected.
+  const storeCaseRef = useDualBeatStore((s) => s.selectedCaseRef);
   const [caseId, setCaseId] = useState<string>("");
   const [run, setRun] = useState<CareGuardRun | null>(null);
   const [loaded, setLoaded] = useState<Loaded>({});
@@ -45,6 +49,68 @@ export function CareGuardConsole() {
   const [progress, setProgress] = useState("");
   const [careEval, setCareEval] = useState<Record<string, unknown> | null>(null);
   const [evalBusy, setEvalBusy] = useState(false);
+
+  // Case source: pick a real packaged case (of the 1,000) OR upload a FHIR bundle.
+  const [cases, setCases] = useState<CaseListRow[]>([]);
+  const [selectedCase, setSelectedCase] = useState<string>("");
+  const [caseFilter, setCaseFilter] = useState<string>("");
+  const [uploadBundle, setUploadBundle] = useState<unknown | null>(null);
+  const [uploadName, setUploadName] = useState<string>("");
+  const [sourceLabel, setSourceLabel] = useState<string>("");
+  const [runningStage, setRunningStage] = useState<string>("");
+  const [ingestion, setIngestion] = useState<{
+    file_count: number; files_analyzed: string[]; modalities_analyzed: string[];
+    labs_summary: Record<string, unknown>; ehr_counts: Record<string, number>;
+    ecg: Record<string, unknown>; analysis_profiles: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    careguardCasesApi
+      .list()
+      .then((r) => {
+        if (!alive) return;
+        setCases(r.cases);
+        if (r.cases[0]) setSelectedCase(r.cases[0].case_id);
+      })
+      .catch((e) => setError(`Could not load cases: ${(e as Error).message}`));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const filteredCases = useMemo(() => {
+    const q = caseFilter.trim().toLowerCase();
+    const rows = q
+      ? cases.filter(
+          (c) =>
+            c.case_id.toLowerCase().includes(q) ||
+            (c.cv_categories ?? "").toLowerCase().includes(q) ||
+            (c.ecg_superclass ?? "").toLowerCase().includes(q),
+        )
+      : cases;
+    return rows.slice(0, 200);
+  }, [cases, caseFilter]);
+
+  const onUpload = useCallback((file: File | undefined) => {
+    if (!file) return;
+    file
+      .text()
+      .then((text) => {
+        const parsed = JSON.parse(text);
+        setUploadBundle(parsed);
+        setUploadName(file.name);
+        setSelectedCase("");
+        setError("");
+      })
+      .catch(() => setError(`Could not parse ${file.name} as a FHIR JSON bundle`));
+  }, []);
+
+  const clearUpload = useCallback(() => {
+    setUploadBundle(null);
+    setUploadName("");
+    if (cases[0]) setSelectedCase(cases[0].case_id);
+  }, [cases]);
 
   const runCareEval = useCallback(async () => {
     if (!caseId) return;
@@ -77,25 +143,46 @@ export function CareGuardConsole() {
   }, []);
 
   const runAll = useCallback(async () => {
-    setBusy(true); setError(""); setLoaded({}); setRun(null); setCaseId(""); setDecision("");
+    if (!uploadBundle && !selectedCase) {
+      setError("Select a patient case or upload a FHIR bundle first.");
+      return;
+    }
+    setBusy(true); setError(""); setLoaded({}); setRun(null); setCaseId(""); setDecision(""); setRunningStage(""); setIngestion(null);
     try {
-      const imp = await careguardApi.importFixture("cardiorenal-bundle", question);
-      setCaseId(imp.case_id);
-      const created = await careguardApi.createRun(imp.case_id);
+      // Analyze the REAL selected case across ALL its files (FHIR + report +
+      // med-evidence + ECG + EHR + analysis), or an uploaded bundle.
+      let impCaseId: string;
+      if (uploadBundle) {
+        setSourceLabel(uploadName || "uploaded bundle");
+        const imp = await careguardApi.importBundle(uploadBundle, question);
+        impCaseId = imp.case_id;
+      } else {
+        setSourceLabel(selectedCase);
+        const pkg = await careguardApi.loadPackaged(selectedCase, question);
+        impCaseId = pkg.case_id;
+        setIngestion(pkg.ingestion);
+      }
+      setCaseId(impCaseId);
+      const created = await careguardApi.createRun(impCaseId);
       let r = created.run;
       setRun(r);
+      // Drive the staged pipeline one bounded stage per call — the pill row
+      // updates live as each of the 8 agents completes.
       for (let i = 0; i < 12; i++) {
+        setRunningStage(r.next_stage ?? "");
         const out = await careguardApi.advance(r.run_id);
         r = out.run; setRun({ ...r });
-        if (out.terminal) break;
+        if (out.terminal || !r.next_stage || r.status === "completed") break;
       }
-      await refresh(imp.case_id);
+      setRunningStage("");
+      await refresh(impCaseId);
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
+      setRunningStage("");
     }
-  }, [question, refresh]);
+  }, [uploadBundle, uploadName, selectedCase, question, refresh]);
 
   const sendDecision = useCallback(async (d: string) => {
     if (!caseId) return;
@@ -105,15 +192,28 @@ export function CareGuardConsole() {
     await refresh(caseId);
   }, [caseId, refresh]);
 
+  // Embedded tab: adopt the case picked in the main panel + auto-run once, so
+  // CareGuard analyzes the SAME case with no separate selection.
+  const autoRunRef = useRef<string>("");
+  useEffect(() => {
+    if (embedded && storeCaseRef) setSelectedCase(storeCaseRef);
+  }, [embedded, storeCaseRef]);
+  useEffect(() => {
+    if (embedded && storeCaseRef && selectedCase === storeCaseRef && autoRunRef.current !== storeCaseRef && !busy) {
+      autoRunRef.current = storeCaseRef;
+      runAll();
+    }
+  }, [embedded, storeCaseRef, selectedCase, busy, runAll]);
+
   if (!CAREGUARD_ENABLED) {
     return (
-      <main style={wrap}>
+      <div style={wrap}>
         <h1 style={{ fontSize: 20, fontWeight: 700 }}>DualBeat CareGuard</h1>
         <p style={{ color: "#64748b" }}>
           CareGuard is disabled. Set <code>NEXT_PUBLIC_CAREGUARD_ENABLED=true</code> (and{" "}
           <code>CAREGUARD_ENABLED=true</code> on the API) to enable this module.
         </p>
-      </main>
+      </div>
     );
   }
 
@@ -121,7 +221,7 @@ export function CareGuardConsole() {
   const critic = loaded.critic as { safe_to_display?: boolean; blocked_reasons?: string[]; scorecard?: Record<string, number> } | undefined;
 
   return (
-    <main style={wrap}>
+    <div style={wrap}>
       <header style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 800, margin: 0 }}>DualBeat CareGuard</h1>
@@ -132,17 +232,95 @@ export function CareGuardConsole() {
         <span style={banner}>{DISCLAIMER}</span>
       </header>
 
-      <section style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-        <input value={question} onChange={(e) => setQuestion(e.target.value)} style={input} aria-label="Clinical question" />
-        <button onClick={runAll} disabled={busy} style={primaryBtn}>
-          {busy ? "Running…" : "Import Abridge FHIR bundle & run review"}
-        </button>
+      <section style={card}>
+        {embedded ? (
+          <>
+            <h2 style={h2}>CareGuard review{selectedCase ? ` · ${selectedCase}` : ""}</h2>
+            <p style={sub}>Analyzing the case selected in the main panel — runs automatically, drafts appear below. No separate selection needed.</p>
+          </>
+        ) : (
+          <>
+            <h2 style={h2}>Patient case</h2>
+            <p style={sub}>Pick one of the {cases.length || "…"} real packaged cases, or upload a FHIR R4 bundle. The console analyzes that exact case.</p>
+          </>
+        )}
+
+        {!embedded && (uploadBundle ? (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+            <span style={{ ...tag, background: "#dcfce7", color: "#166534", marginLeft: 0 }}>Uploaded: {uploadName}</span>
+            <button onClick={clearUpload} style={{ ...secondaryBtn, padding: "4px 10px" }}>Use a packaged case instead</button>
+          </div>
+        ) : (
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 8 }}>
+            <input
+              value={caseFilter}
+              onChange={(e) => setCaseFilter(e.target.value)}
+              placeholder="Filter by case id / cv category / ECG class…"
+              style={{ ...input, minWidth: 220 }}
+              aria-label="Filter cases"
+            />
+            <select
+              value={selectedCase}
+              onChange={(e) => setSelectedCase(e.target.value)}
+              style={{ ...input, minWidth: 320 }}
+              aria-label="Select a patient case"
+            >
+              {filteredCases.length === 0 && <option value="">No matching case</option>}
+              {filteredCases.map((c) => (
+                <option key={c.case_id} value={c.case_id}>
+                  {c.case_id} · {c.gender ?? "?"} {c.age ?? "?"}y · {(c.cv_categories ?? "").split("|").slice(0, 2).join(", ") || "—"}
+                </option>
+              ))}
+            </select>
+            <label style={{ ...secondaryBtn, display: "inline-flex", alignItems: "center", gap: 6 }}>
+              Upload FHIR…
+              <input
+                type="file"
+                accept="application/json,.json"
+                onChange={(e) => onUpload(e.target.files?.[0])}
+                style={{ display: "none" }}
+              />
+            </label>
+          </div>
+        ))}
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          {!embedded && <input value={question} onChange={(e) => setQuestion(e.target.value)} style={input} aria-label="Clinical question" placeholder="Clinical question" />}
+          <button onClick={runAll} disabled={busy || (!selectedCase && !uploadBundle)} style={primaryBtn}>
+            {busy ? (runningStage ? `Running ${runningStage.replace(/_/g, " ")}…` : "Running…")
+              : embedded ? "Re-run CareGuard review" : "Run review on this case"}
+          </button>
+          {embedded && !selectedCase && (
+            <span style={{ ...sub, margin: 0 }}>Select a case in the main panel to begin.</span>
+          )}
+        </div>
       </section>
       {error && <div style={{ color: "#b91c1c", fontSize: 13 }}>Error: {error}</div>}
 
+      {ingestion && (
+        <section style={card}>
+          <h2 style={h2}>Multimodal ingestion · {ingestion.file_count} files · {ingestion.modalities_analyzed.length} modalities</h2>
+          <p style={sub}>Every file in this case was analyzed — {ingestion.modalities_analyzed.join(", ")}.</p>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+            {ingestion.modalities_analyzed.map((m) => <span key={m} style={{ ...tag, marginLeft: 0 }}>{m}</span>)}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 16, fontSize: 12 }}>
+            {Object.keys(ingestion.labs_summary || {}).length > 0 && (
+              <div><strong>Labs:</strong> {Object.entries(ingestion.labs_summary).map(([k, v]) => `${k} ${v}`).join(", ")}</div>
+            )}
+            {ingestion.ecg?.available ? <div><strong>ECG:</strong> present (heartbeat context)</div> : null}
+            {ingestion.analysis_profiles?.length ? <div><strong>Profiles:</strong> {ingestion.analysis_profiles.join(", ")}</div> : null}
+          </div>
+          <details style={{ marginTop: 6 }}>
+            <summary style={{ fontSize: 11, color: "var(--ht-muted)", cursor: "pointer" }}>files analyzed</summary>
+            <ul style={{ ...ul, fontSize: 11, color: "var(--ht-muted)" }}>{ingestion.files_analyzed.map((f) => <li key={f}>{f}</li>)}</ul>
+          </details>
+        </section>
+      )}
+
       {run && (
         <section style={card}>
-          <h2 style={h2}>Pipeline · {run.status}</h2>
+          <h2 style={h2}>Pipeline · {run.status}{runningStage ? ` · running ${runningStage.replace(/_/g, " ")}…` : ""}</h2>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {STAGES.map((s) => {
               const done = run.completed_stages.includes(s);
@@ -186,7 +364,7 @@ export function CareGuardConsole() {
               <div style={{ fontWeight: 700 }}>
                 {c.organization} {c.version} · {c.section}
                 {c.recommendation_class && <span style={tag}>Class {c.recommendation_class}/{c.evidence_level}</span>}
-                {c.synthetic_excerpt && <span style={{ ...tag, background: "#fef9c3", color: "#854d0e" }}>demo excerpt</span>}
+                {c.synthetic_excerpt && <span style={{ ...tag, background: "#fef9c3", color: "#854d0e" }}>synthetic excerpt</span>}
               </div>
               <p style={{ fontSize: 13, margin: "4px 0", color: "#334155" }}>{c.passage}</p>
               <div style={{ fontSize: 11, color: "#94a3b8" }}>sha256 {c.sha256?.slice(0, 16)}… · {c.canonical_source}</div>
@@ -352,7 +530,7 @@ export function CareGuardConsole() {
 
       {/* Lower-right analysis agent — always available once a case is loaded. */}
       <CareGuardCopilot caseId={caseId} />
-    </main>
+    </div>
   );
 }
 
@@ -363,9 +541,8 @@ function FactList({ title, facts }: { title: string; facts: { fact_id: string; d
       <div style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>{title}</div>
       <ul style={ul}>
         {facts.map((f) => (
-          <li key={f.fact_id} style={{ fontSize: 13 }}>
+          <li key={f.fact_id} title={`FHIR source: ${f.json_pointer}`} style={{ fontSize: 13 }}>
             {f.display ?? String(f.value)}{f.unit ? ` ${f.unit}` : ""}
-            <span title={f.json_pointer} style={{ fontSize: 10, color: "#94a3b8", marginLeft: 6 }}>↳ {f.json_pointer}</span>
           </li>
         ))}
       </ul>
@@ -425,22 +602,22 @@ function SimTable({ sim }: { sim: Record<string, unknown> }) {
   );
 }
 
-// --- inline styles (self-contained; no dependency on the DualBeat theme) ---
-const wrap: React.CSSProperties = { maxWidth: 1000, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 16, fontFamily: "ui-sans-serif, system-ui, sans-serif", color: "#0f172a" };
-const card: React.CSSProperties = { border: "1px solid #cbd5e1", borderRadius: 10, padding: 16, background: "#ffffff" };
-const banner: React.CSSProperties = { background: "#fef3c7", color: "#854d0e", padding: "6px 10px", borderRadius: 6, fontSize: 12, fontWeight: 600 };
-const h2: React.CSSProperties = { fontSize: 15, fontWeight: 700, margin: "0 0 8px" };
-const h3: React.CSSProperties = { fontSize: 13, fontWeight: 700, margin: "12px 0 6px", color: "#475569" };
-const sub: React.CSSProperties = { fontSize: 12, color: "#64748b", margin: "0 0 8px" };
-const input: React.CSSProperties = { flex: 1, minWidth: 260, padding: "8px 10px", border: "1px solid #cbd5e1", borderRadius: 6, fontSize: 13 };
-const primaryBtn: React.CSSProperties = { padding: "8px 14px", background: "#0f766e", color: "#fff", border: "none", borderRadius: 6, fontWeight: 600, cursor: "pointer" };
-const secondaryBtn: React.CSSProperties = { padding: "8px 12px", background: "#fff", color: "#0f172a", border: "1px solid #cbd5e1", borderRadius: 6, cursor: "pointer", fontSize: 13 };
+// --- styles: DualBeat theme tokens (accent = red/maroon, sharp corners) ----
+const wrap: React.CSSProperties = { maxWidth: 1040, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 14, fontFamily: "ui-sans-serif, system-ui, sans-serif", color: "var(--ht-ink)" };
+const card: React.CSSProperties = { border: "2px solid var(--ht-line-strong)", borderRadius: 4, padding: 16, background: "var(--ht-surface-1)" };
+const banner: React.CSSProperties = { background: "var(--ht-warn-soft)", color: "var(--ht-warn)", padding: "6px 10px", borderRadius: 3, fontSize: 12, fontWeight: 600, border: "1px solid var(--ht-warn-line)" };
+const h2: React.CSSProperties = { fontSize: 15, fontWeight: 700, margin: "0 0 8px", color: "var(--ht-ink)" };
+const h3: React.CSSProperties = { fontSize: 13, fontWeight: 700, margin: "12px 0 6px", color: "var(--ht-ink-2)" };
+const sub: React.CSSProperties = { fontSize: 12, color: "var(--ht-muted)", margin: "0 0 8px" };
+const input: React.CSSProperties = { flex: 1, minWidth: 260, padding: "8px 10px", border: "1px solid var(--ht-line-strong)", borderRadius: 3, fontSize: 13, background: "var(--ht-surface-1)", color: "var(--ht-ink)" };
+const primaryBtn: React.CSSProperties = { padding: "8px 14px", background: "var(--ht-accent)", color: "var(--ht-accent-ink)", border: "none", borderRadius: 3, fontWeight: 700, cursor: "pointer" };
+const secondaryBtn: React.CSSProperties = { padding: "8px 12px", background: "var(--ht-surface-1)", color: "var(--ht-ink)", border: "1px solid var(--ht-line-strong)", borderRadius: 3, cursor: "pointer", fontSize: 13 };
 const pill: React.CSSProperties = { padding: "3px 8px", borderRadius: 999, fontSize: 11, fontWeight: 600 };
-const tag: React.CSSProperties = { marginLeft: 8, padding: "1px 6px", borderRadius: 4, fontSize: 10, background: "#e0f2fe", color: "#075985", fontWeight: 600 };
-const scorePill: React.CSSProperties = { padding: "2px 8px", borderRadius: 999, fontSize: 11, background: "#f1f5f9", color: "#334155" };
-const warnBox: React.CSSProperties = { background: "#fff7ed", border: "1px solid #fed7aa", borderRadius: 8, padding: 10, marginTop: 8 };
-const evBox: React.CSSProperties = { border: "1px solid #e2e8f0", borderRadius: 8, padding: 10, marginTop: 8 };
+const tag: React.CSSProperties = { marginLeft: 8, padding: "1px 6px", borderRadius: 3, fontSize: 10, background: "var(--ht-signal-soft)", color: "var(--ht-signal)", fontWeight: 600, border: "1px solid var(--ht-signal-line)" };
+const scorePill: React.CSSProperties = { padding: "2px 8px", borderRadius: 999, fontSize: 11, background: "var(--ht-surface-3)", color: "var(--ht-ink-2)" };
+const warnBox: React.CSSProperties = { background: "var(--ht-warn-soft)", border: "1px solid var(--ht-warn-line)", borderRadius: 3, padding: 10, marginTop: 8, color: "var(--ht-ink)" };
+const evBox: React.CSSProperties = { border: "1px solid var(--ht-line)", borderRadius: 3, padding: 10, marginTop: 8, background: "var(--ht-surface-2)" };
 const table: React.CSSProperties = { borderCollapse: "collapse", width: "100%", fontSize: 12 };
-const th: React.CSSProperties = { textAlign: "left", padding: "6px 8px", borderBottom: "2px solid #e2e8f0", color: "#475569" };
-const td: React.CSSProperties = { padding: "6px 8px", borderBottom: "1px solid #f1f5f9", verticalAlign: "top" };
+const th: React.CSSProperties = { textAlign: "left", padding: "6px 8px", borderBottom: "2px solid var(--ht-line-strong)", color: "var(--ht-ink-2)" };
+const td: React.CSSProperties = { padding: "6px 8px", borderBottom: "1px solid var(--ht-line)", verticalAlign: "top" };
 const ul: React.CSSProperties = { margin: "4px 0", paddingLeft: 18 };
